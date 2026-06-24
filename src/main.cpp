@@ -12,9 +12,22 @@
 // --- KONFIGURASI PIN & ALAMAT ---
 #define LCD_ADDR     0x27 
 #define KEYPAD_ADDR  0x21 
-#define BUZZER_PIN   4   
+#define BUZZER_PIN   23
 #define I2C_SDA      21
 #define I2C_SCL      22
+#define RED_LED_PIN    26   // LED merah  -> D26
+#define GREEN_LED_PIN  25   // LED hijau  -> D25
+
+// --- KEAMANAN & KAPASITAS FINGERPRINT ---
+#define MIN_MATCH_SCORE  60   // tolak match 1:N di bawah skor ini (tune 50-80 stlh ukur di hardware)
+#define SENSOR_CAPACITY  127  // fallback; nilai asli dibaca dari finger.capacity saat boot
+
+// --- INSTRUMENTASI PENGUJIAN (UAS BAB VIII) ---
+// Set ke 0 untuk menonaktifkan SEMUA log [METRIK]/[KONEKSI] tanpa mengubah perilaku alat.
+// Saat aktif (1): firmware mencetak waktu pencocokan sensor (8.3), durasi tiap panggilan
+// API (8.4), durasi sinkronisasi template saat boot (8.4), serta penghitung reconnect
+// Wi-Fi & rasio transaksi sukses (8.5). Baca dari Serial Monitor @115200.
+#define METRICS 1
 
 LiquidCrystal_I2C lcd(LCD_ADDR, 16, 2);
 KeypadI2C keypad(KEYPAD_ADDR);
@@ -23,12 +36,19 @@ Adafruit_Fingerprint finger = Adafruit_Fingerprint(&mySerial);
 
 bool lcdStatus = true;
 bool debugMode = false;
+uint16_t gSensorCapacity = SENSOR_CAPACITY;  // diisi dari sensor saat setup()
+
+#if METRICS
+uint32_t gReconnectCount = 0;   // jumlah reconnect Wi-Fi sukses (uji keandalan 8.5)
+uint32_t gPayTotal       = 0;   // total transaksi pembayaran yang dikirim ke API
+uint32_t gPaySuccess     = 0;   // transaksi pembayaran yang sukses
+#endif
 
 // --- PROTOTIPE FUNGSI ---
 void showMenuLCD();
 void showProductionMenu();
 void showDebugMenu();
-void enrollFingerprint(int id);
+void enrollFingerprint(int id, bool checkDuplicate = false);
 void enrollMultiAngle(int baseID);
 void connectWiFi();
 bool apiPing(String& outTerminalCode);
@@ -61,11 +81,18 @@ void toggleLCD();
 void manageDatabase();
 void beepOK();
 void beepFail();
+void testLEDs();
+int findFreeSlot();
 
 void setup() {
   Serial.begin(115200);
   pinMode(BUZZER_PIN, OUTPUT);
-  digitalWrite(BUZZER_PIN, LOW); 
+  digitalWrite(BUZZER_PIN, LOW);
+  pinMode(RED_LED_PIN, OUTPUT);
+  digitalWrite(RED_LED_PIN, LOW);
+  pinMode(GREEN_LED_PIN, OUTPUT);
+  digitalWrite(GREEN_LED_PIN, LOW);
+  testLEDs();   // POST: blink kedua LED segera saat boot
 
   Wire.begin(I2C_SDA, I2C_SCL);
   keypad.begin();
@@ -74,7 +101,7 @@ void setup() {
   lcd.backlight();
   lcd.print("Sistem Ready");
 
-  mySerial.begin(57600, SERIAL_8N1, 17, 16); 
+  mySerial.begin(57600, SERIAL_8N1, 16, 17); // RX=16, TX=17 (ditukar dari 17,16)
   finger.begin(57600);
 
   if (finger.verifyPassword()) {
@@ -84,6 +111,10 @@ void setup() {
     Serial.println("[Setup] Sensor sidik jari TIDAK DITEMUKAN");
     beepFail();
   }
+
+  finger.getParameters();  // isi finger.capacity dari sensor
+  gSensorCapacity = (finger.capacity > 0) ? finger.capacity : SENSOR_CAPACITY;
+  Serial.print("[Setup] Kapasitas sensor = "); Serial.println(gSensorCapacity);
 
   finger.getTemplateCount();
   Serial.print("[Setup] Jumlah template tersimpan: ");
@@ -190,10 +221,13 @@ void loop() {
       } else {
         Serial.println("Usage: EXPORT <slot 1-127>");
       }
+    } else if (cmd == "TESTLED") {
+      Serial.println("Menjalankan test LED...");
+      testLEDs();
     } else if (cmd.length() > 0) {
       Serial.print("Command tidak dikenal: ");
       Serial.println(cmd);
-      Serial.println("Available: WIPE, EXPORT <slot>");
+      Serial.println("Available: WIPE, EXPORT <slot>, TESTLED");
     }
   }
 
@@ -405,7 +439,7 @@ int getIDFromKeypad() {
   }
 }
 
-void enrollFingerprint(int id) {
+void enrollFingerprint(int id, bool checkDuplicate) {
   const int MAX_ATTEMPTS = 3;
   int p = -1;
   bool modelOk = false;
@@ -448,6 +482,18 @@ void enrollFingerprint(int id) {
       continue;
     }
     beepOK();
+
+    if (checkDuplicate) {
+      uint8_t s = finger.fingerSearch();   // cari CharBuffer1 (jari ini) di library; tidak merusak buffer
+      if (s == FINGERPRINT_OK && finger.confidence >= MIN_MATCH_SCORE) {
+        lcd.clear(); lcd.print("Jari Sdh Terdaftar");
+        lcd.setCursor(0, 1); lcd.print("Slot ID: "); lcd.print(finger.fingerID);
+        Serial.print("[Enroll] DUPLIKAT match ID="); Serial.print(finger.fingerID);
+        Serial.print(" skor="); Serial.println(finger.confidence);
+        beepFail(); delay(3000);
+        return;   // batal sebelum storeModel
+      }
+    }
 
     lcd.clear();
     lcd.print("Lepas Jari");
@@ -520,6 +566,11 @@ void enrollFingerprint(int id) {
     finger.getTemplateCount();
     Serial.print("[Enroll] Total template sekarang: ");
     Serial.println(finger.templateCount);
+  } else if (p == FINGERPRINT_BADLOCATION || p == FINGERPRINT_FLASHERR) {
+    lcd.clear(); lcd.print("Memori Penuh/Err");
+    lcd.setCursor(0, 1); lcd.print("Kode: 0x"); lcd.print(p, HEX);
+    Serial.println("[Enroll] storeModel gagal: kapasitas/flash");
+    beepFail();
   } else {
     lcd.clear(); lcd.print("Gagal: Store");
     lcd.setCursor(0, 1); lcd.print("Kode: 0x"); lcd.print(p, HEX);
@@ -586,6 +637,9 @@ uint8_t getFingerprintID() {
     return p;
   }
   Serial.println("[Scan] getImage() = OK");
+#if METRICS
+  unsigned long tScan0 = millis();   // mulai ukur waktu pencocokan (uji akurasi 8.3)
+#endif
 
   p = finger.image2Tz();
   if (p != FINGERPRINT_OK) {
@@ -606,7 +660,33 @@ uint8_t getFingerprintID() {
   Serial.println("[Scan] image2Tz() = OK");
 
   p = finger.fingerSearch();
-  if (p == FINGERPRINT_OK) {
+#if METRICS
+  unsigned long scanMs = millis() - tScan0;   // waktu pencocokan (image2Tz + fingerSearch)
+#endif
+  if (p == FINGERPRINT_OK && finger.confidence < MIN_MATCH_SCORE) {
+#if METRICS
+    Serial.print("[METRIK] tx=SCAN result=LOWCONF match_ms="); Serial.print(scanMs);
+    Serial.print(" conf="); Serial.print(finger.confidence);
+    Serial.print(" fp="); Serial.println(finger.fingerID);
+#endif
+    Serial.print("[Scan] match skor rendah="); Serial.println(finger.confidence);
+    lcd.clear();
+    lcd.print("Skor Rendah");
+    lcd.setCursor(0, 1);
+    lcd.print("Coba Lagi...");
+    beepFail();
+    delay(800);
+    lcd.clear();
+    lcd.print("Mode: Scan");
+    lcd.setCursor(0, 1);
+    lcd.print("Tempel Jari...");
+    return FINGERPRINT_NOTFOUND;
+  } else if (p == FINGERPRINT_OK) {
+#if METRICS
+    Serial.print("[METRIK] tx=SCAN result=MATCH match_ms="); Serial.print(scanMs);
+    Serial.print(" conf="); Serial.print(finger.confidence);
+    Serial.print(" fp="); Serial.println(finger.fingerID);
+#endif
     Serial.print("[Scan] fingerSearch() = OK, ID=");
     Serial.print(finger.fingerID);
     Serial.print(" confidence=");
@@ -617,6 +697,9 @@ uint8_t getFingerprintID() {
     lcd.print("Berhasil!");
     beepOK();
   } else if (p == FINGERPRINT_NOTFOUND) {
+#if METRICS
+    Serial.print("[METRIK] tx=SCAN result=NOTFOUND match_ms="); Serial.println(scanMs);
+#endif
     Serial.println("[Scan] fingerSearch() = NOTFOUND (jari tidak match)");
     lcd.clear();
     lcd.print("Tidak Cocok");
@@ -685,6 +768,31 @@ void beepFail() {
   }
 }
 
+void testLEDs() {
+  Serial.println("[TEST] LED merah (D26) ON");
+  digitalWrite(RED_LED_PIN, HIGH);
+  delay(400);
+  digitalWrite(RED_LED_PIN, LOW);
+  delay(200);
+  Serial.println("[TEST] LED hijau (D25) ON");
+  digitalWrite(GREEN_LED_PIN, HIGH);
+  delay(400);
+  digitalWrite(GREEN_LED_PIN, LOW);
+  Serial.println("[TEST] Selesai - kedua LED seharusnya sempat menyala.");
+}
+
+// Cari slot kosong pertama (1..kapasitas sensor). Kembalikan -1 jika penuh.
+// loadModel() OK = slot terisi; gagal = slot kosong.
+int findFreeSlot() {
+  for (int i = 1; i <= (int)gSensorCapacity; i++) {
+    if (finger.loadModel(i) != FINGERPRINT_OK) {
+      return i;
+    }
+    yield();
+  }
+  return -1;
+}
+
 bool ensureWiFi(uint32_t maxWaitMs) {
   if (WiFi.status() == WL_CONNECTED) return true;
   Serial.println("[WiFi] Lost, reconnecting...");
@@ -697,6 +805,12 @@ bool ensureWiFi(uint32_t maxWaitMs) {
   bool ok = WiFi.status() == WL_CONNECTED;
   Serial.print("[WiFi] reconnect ");
   Serial.println(ok ? "OK" : "GAGAL");
+#if METRICS
+  if (ok) {
+    gReconnectCount++;
+    Serial.print("[KONEKSI] reconnect_total="); Serial.println(gReconnectCount);
+  }
+#endif
   return ok;
 }
 
@@ -844,12 +958,17 @@ bool apiUserByFingerprint(int fingerprintId, int& outUserId, String& outName, St
   http.addHeader("Accept", "application/json");
   http.setTimeout(8000);
 
+  unsigned long tApi0 = millis();
   int code = http.GET();
   String payload = http.getString();
   http.end();
+  unsigned long apiMs = millis() - tApi0;
 
   Serial.print("[API] HTTP "); Serial.println(code);
   Serial.print("[API] body: "); Serial.println(payload);
+#if METRICS
+  Serial.print("[METRIK] api=user-by-fingerprint dur_ms="); Serial.println(apiMs);
+#endif
 
   StaticJsonDocument<512> doc;
   DeserializationError err = deserializeJson(doc, payload);
@@ -894,12 +1013,17 @@ bool apiCheckBalance(int userId, const String& pin, long& outBalance, String& ou
   http.addHeader("Accept", "application/json");
   http.setTimeout(8000);
 
+  unsigned long tApi0 = millis();
   int code = http.POST(body);
   String payload = http.getString();
   http.end();
+  unsigned long apiMs = millis() - tApi0;
 
   Serial.print("[API] HTTP "); Serial.println(code);
   Serial.print("[API] body: "); Serial.println(payload);
+#if METRICS
+  Serial.print("[METRIK] api=check-balance dur_ms="); Serial.println(apiMs);
+#endif
 
   StaticJsonDocument<512> doc;
   DeserializationError err = deserializeJson(doc, payload);
@@ -932,10 +1056,19 @@ void doCheckBalance() {
 
   unsigned long start = millis();
   uint8_t scanResult = 0xFF;
+#if METRICS
+  unsigned long matchMs = 0;   // waktu pencocokan sensor: jari terdeteksi -> match (8.3)
+#endif
   while (millis() - start < 15000) {
     scanResult = finger.getImage();
     if (scanResult == FINGERPRINT_OK) {
+#if METRICS
+      unsigned long tMatch0 = millis();
+#endif
       if (finger.image2Tz() == FINGERPRINT_OK && finger.fingerSearch() == FINGERPRINT_OK) {
+#if METRICS
+        matchMs = millis() - tMatch0;
+#endif
         break;
       }
       scanResult = 0xFF;
@@ -954,9 +1087,23 @@ void doCheckBalance() {
     return;
   }
 
+  if (finger.confidence < MIN_MATCH_SCORE) {
+    lcd.clear(); lcd.print("Sidik Kurang");
+    lcd.setCursor(0, 1); lcd.print("Yakin, Ulangi");
+    Serial.print("[Verify] DITOLAK skor="); Serial.print(finger.confidence);
+    Serial.print(" < "); Serial.println(MIN_MATCH_SCORE);
+    beepFail(); delay(2000);
+    return;
+  }
+
   int fpId = finger.fingerID;
   Serial.print("[CekSaldo] FP match ID="); Serial.print(fpId);
   Serial.print(" conf="); Serial.println(finger.confidence);
+#if METRICS
+  Serial.print("[METRIK] tx=SALDO match_ms="); Serial.print(matchMs);
+  Serial.print(" conf="); Serial.print(finger.confidence);
+  Serial.print(" fp="); Serial.println(fpId);
+#endif
 
   lcd.clear();
   lcd.print("Cek User...");
@@ -1132,38 +1279,36 @@ void doEnrollWithAPI() {
     return;
   }
 
-  lcd.clear();
-  lcd.print("User ID: ");
-  lcd.print(userId);
-  lcd.setCursor(0, 1);
-  lcd.print("FP Slot:");
-  long fpId = getNumberFromKeypad(3, 127);
-  if (fpId < 1) {
-    lcd.clear();
-    lcd.print("Dibatalkan");
-    delay(1500);
-    return;
-  }
-
-  Serial.print("[EnrollAPI] userId="); Serial.print(userId);
-  Serial.print(" fingerprintId="); Serial.println(fpId);
-
   long templateCountBefore = 0;
   finger.getTemplateCount();
   templateCountBefore = finger.templateCount;
 
-  if (finger.loadModel(fpId) == FINGERPRINT_OK) {
+  // Auto-alokasi slot kosong pertama (operator tidak perlu pilih manual).
+  // Catatan multi-terminal: dalam model sync-from-server, fingerprint_id bersifat global.
+  // findFreeSlot() lokal aman utk 1 terminal; utk banyak terminal sebaiknya server yang assign ID.
+  int fpId = findFreeSlot();
+  if (fpId < 0) {
     lcd.clear();
-    lcd.print("Slot Sudah Isi!");
+    lcd.print("Memori Penuh!");
     lcd.setCursor(0, 1);
-    lcd.print("Pilih slot lain");
-    Serial.println("[EnrollAPI] Slot sudah terisi, batal");
+    lcd.print("Hapus dulu/WIPE");
+    Serial.println("[EnrollAPI] Kapasitas sensor penuh");
     beepFail();
-    delay(2500);
+    delay(3000);
     return;
   }
 
-  enrollFingerprint(fpId);
+  lcd.clear();
+  lcd.print("User ID: ");
+  lcd.print(userId);
+  lcd.setCursor(0, 1);
+  lcd.print("Auto-slot: ");
+  lcd.print(fpId);
+  Serial.print("[EnrollAPI] userId="); Serial.print(userId);
+  Serial.print(" auto-slot fingerprintId="); Serial.println(fpId);
+  delay(1200);
+
+  enrollFingerprint(fpId, true);
 
   finger.getTemplateCount();
   if (finger.templateCount <= templateCountBefore) {
@@ -1519,12 +1664,17 @@ bool apiPay(int userId, long amount, const String& pin, long& outBalanceAfter, S
   http.addHeader("Accept", "application/json");
   http.setTimeout(10000);
 
+  unsigned long tApi0 = millis();
   int code = http.POST(body);
   String payload = http.getString();
   http.end();
+  unsigned long apiMs = millis() - tApi0;
 
   Serial.print("[API] HTTP "); Serial.println(code);
   Serial.print("[API] body: "); Serial.println(payload);
+#if METRICS
+  Serial.print("[METRIK] api=pay dur_ms="); Serial.println(apiMs);
+#endif
 
   StaticJsonDocument<512> doc;
   DeserializationError err = deserializeJson(doc, payload);
@@ -1574,10 +1724,19 @@ void doPayment() {
 
   unsigned long start = millis();
   uint8_t scanResult = 0xFF;
+#if METRICS
+  unsigned long matchMs = 0;   // waktu pencocokan sensor: jari terdeteksi -> match (8.3)
+#endif
   while (millis() - start < 15000) {
     scanResult = finger.getImage();
     if (scanResult == FINGERPRINT_OK) {
+#if METRICS
+      unsigned long tMatch0 = millis();
+#endif
       if (finger.image2Tz() == FINGERPRINT_OK && finger.fingerSearch() == FINGERPRINT_OK) {
+#if METRICS
+        matchMs = millis() - tMatch0;
+#endif
         break;
       }
       scanResult = 0xFF;
@@ -1596,9 +1755,23 @@ void doPayment() {
     return;
   }
 
+  if (finger.confidence < MIN_MATCH_SCORE) {
+    lcd.clear(); lcd.print("Sidik Kurang");
+    lcd.setCursor(0, 1); lcd.print("Yakin, Ulangi");
+    Serial.print("[Verify] DITOLAK skor="); Serial.print(finger.confidence);
+    Serial.print(" < "); Serial.println(MIN_MATCH_SCORE);
+    beepFail(); delay(2000);
+    return;
+  }
+
   int fpId = finger.fingerID;
   Serial.print("[Bayar] FP match ID="); Serial.print(fpId);
   Serial.print(" conf="); Serial.println(finger.confidence);
+#if METRICS
+  Serial.print("[METRIK] tx=PAY match_ms="); Serial.print(matchMs);
+  Serial.print(" conf="); Serial.print(finger.confidence);
+  Serial.print(" fp="); Serial.println(fpId);
+#endif
 
   lcd.clear();
   lcd.print("Cek User...");
@@ -1643,7 +1816,16 @@ void doPayment() {
 
   long balanceAfter = 0;
   String payUserName;
+#if METRICS
+  gPayTotal++;
+#endif
   if (apiPay(userId, amount, pin, balanceAfter, payUserName, errCode)) {
+#if METRICS
+    gPaySuccess++;
+    Serial.print("[KONEKSI] tx_sukses="); Serial.print(gPaySuccess);
+    Serial.print("/"); Serial.print(gPayTotal);
+    Serial.print(" reconnect_total="); Serial.println(gReconnectCount);
+#endif
     lcd.clear();
     lcd.print("Sukses Bayar!");
     lcd.setCursor(0, 1);
@@ -1677,6 +1859,9 @@ int syncTemplatesFromAPI() {
     return -1;
   }
 
+#if METRICS
+  unsigned long tSync0 = millis();   // ukur durasi sinkronisasi template saat boot (8.4)
+#endif
   HTTPClient http;
   String url = String(API_BASE_URL) + "/api/v1/terminal/templates";
   Serial.print("[Sync] GET "); Serial.println(url);
@@ -1712,6 +1897,19 @@ int syncTemplatesFromAPI() {
 
   Serial.print("[Sync] API returned "); Serial.print(templates.size()); Serial.println(" templates");
 
+  if ((int)templates.size() > (int)gSensorCapacity) {
+    int over = (int)templates.size() - (int)gSensorCapacity;
+    Serial.print("[Sync] PERINGATAN: template server > kapasitas ");
+    Serial.print(gSensorCapacity); Serial.print(", "); Serial.print(over);
+    Serial.println(" tidak akan termuat");
+    lcd.clear();
+    lcd.print("Server>Kapasitas");
+    lcd.setCursor(0, 1);
+    lcd.print(over); lcd.print(" user tdk muat");
+    beepFail();
+    delay(2500);
+  }
+
   int synced = 0;
   int failed = 0;
   for (JsonObject tpl : templates) {
@@ -1746,5 +1944,19 @@ int syncTemplatesFromAPI() {
   Serial.print("[Sync] selesai. synced="); Serial.print(synced);
   Serial.print(" failed="); Serial.print(failed);
   Serial.print(" total di sensor="); Serial.println(finger.templateCount);
+#if METRICS
+  Serial.print("[METRIK] sync_total_ms="); Serial.print(millis() - tSync0);
+  Serial.print(" templates="); Serial.println(synced);
+#endif
+
+  if (failed > 0) {
+    lcd.clear();
+    lcd.print("Sync: "); lcd.print(synced); lcd.print(" ok");
+    lcd.setCursor(0, 1);
+    lcd.print(failed); lcd.print(" GAGAL muat");
+    beepFail();
+    delay(2500);
+  }
+
   return synced;
 }
